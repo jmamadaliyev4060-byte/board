@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>게시판</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Noto Sans KR", "Malgun Gothic", sans-serif; background: #f5f6f8; color: #222; }
+  header { background: #2f5bea; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+  header a { color: #fff; text-decoration: none; font-weight: 700; font-size: 20px; }
+  header .right { display: flex; gap: 12px; align-items: center; font-size: 14px; }
+  main { max-width: 860px; margin: 24px auto; padding: 0 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 16px; }
+  button, .btn { background: #2f5bea; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; text-decoration: none; display: inline-block; }
+  button.ghost { background: #e7ebf3; color: #333; }
+  button.danger { background: #d64545; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea { width: 100%; padding: 10px; border: 1px solid #ccd2dc; border-radius: 6px; font: inherit; margin-bottom: 12px; }
+  textarea { min-height: 160px; resize: vertical; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 10px; overflow: hidden; }
+  th, td { padding: 12px; border-bottom: 1px solid #eee; text-align: left; font-size: 15px; }
+  th { background: #fafbfc; color: #666; font-weight: 600; }
+  tr.row:hover td { background: #f0f5ff; cursor: pointer; }
+  .meta { color: #888; font-size: 13px; }
+  .content { white-space: pre-wrap; line-height: 1.7; margin: 16px 0; }
+  .actions { display: flex; gap: 8px; }
+  .comment { border-top: 1px solid #eee; padding: 12px 0; }
+  .comment .body { white-space: pre-wrap; margin: 6px 0; }
+  .err { color: #d64545; font-size: 14px; margin: 6px 0 10px; min-height: 18px; }
+  .row-between { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  h2 { margin: 0 0 12px; }
+  .small { font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <a href="#/">📋 게시판</a>
+  <div class="right" id="userbox"></div>
+</header>
+<main id="app"></main>
+
+<script>
+const app = document.getElementById('app');
+const userbox = document.getElementById('userbox');
+let me = null;
+
+// ---------- 공통 ----------
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = (iso) => new Date(iso).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' });
+const edited = (o) => (o.updatedAt !== o.createdAt ? ' (수정됨)' : '');
+
+async function api(method, url, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = localStorage.getItem('token');
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '요청에 실패했습니다.');
+  return data;
+}
+
+function renderUserBox() {
+  userbox.innerHTML = me
+    ? `<span>${esc(me.username)} 님</span><button class="ghost" id="logout">로그아웃</button>`
+    : `<a class="btn ghost" style="color:#333" href="#/login">로그인</a><a class="btn ghost" style="color:#333" href="#/signup">회원가입</a>`;
+  const lo = document.getElementById('logout');
+  if (lo) lo.onclick = async () => {
+    await api('POST', '/api/logout').catch(() => {});
+    localStorage.removeItem('token'); me = null; renderUserBox(); location.hash = '#/';
+  };
+}
+
+// 로그인이 필요한 화면 가드
+function requireLogin() {
+  if (me) return true;
+  location.hash = '#/login';
+  return false;
+}
+
+// ---------- 화면: 목록 (공개) ----------
+async function viewList() {
+  const { posts } = await api('GET', '/api/posts');
+  app.innerHTML = `
+    <div class="row-between">
+      <h2>글 목록</h2>
+      <button id="write">글쓰기</button>
+    </div>
+    <table>
+      <thead><tr><th style="width:60px">번호</th><th>제목</th><th style="width:110px">작성자</th><th style="width:150px">작성일</th></tr></thead>
+      <tbody>
+        ${posts.length ? posts.map((p) => `
+          <tr class="row" data-id="${p.id}">
+            <td>${p.id}</td>
+            <td>${esc(p.title)} ${p.commentCount ? `<span class="meta">[${p.commentCount}]</span>` : ''}</td>
+            <td>${esc(p.author)}</td>
+            <td class="meta">${fmt(p.createdAt)}</td>
+          </tr>`).join('') : `<tr><td colspan="4" class="meta" style="text-align:center;padding:30px">아직 글이 없습니다.</td></tr>`}
+      </tbody>
+    </table>`;
+  app.querySelectorAll('tr.row').forEach((tr) => tr.onclick = () => location.hash = '#/post/' + tr.dataset.id);
+  document.getElementById('write').onclick = () => { if (requireLogin()) location.hash = '#/write'; };
+}
+
+// ---------- 화면: 글 상세 (공개) ----------
+async function viewPost(id) {
+  let data;
+  try { data = await api('GET', '/api/posts/' + id); }
+  catch (e) { app.innerHTML = `<div class="card">${esc(e.message)}</div><a href="#/">목록으로</a>`; return; }
+  const { post, comments } = data;
+  const mine = me && me.id === post.authorId;
+
+  app.innerHTML = `
+    <div class="card">
+      <h2>${esc(post.title)}</h2>
+      <div class="meta">${esc(post.author)} · ${fmt(post.createdAt)}${edited(post)}</div>
+      <div class="content">${esc(post.content)}</div>
+      <div class="actions">
+        <a class="btn ghost" href="#/">목록</a>
+        ${mine ? `<button class="ghost" id="edit">수정</button><button class="danger" id="del">삭제</button>` : ''}
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">댓글 ${comments.length}</h3>
+      <div id="comments">
+        ${comments.map(commentHtml).join('') || '<div class="meta">댓글이 없습니다.</div>'}
+      </div>
+      <div style="margin-top:16px">
+        ${me
+          ? `<textarea id="newc" placeholder="댓글을 입력하세요" style="min-height:80px"></textarea>
+             <div class="err" id="cerr"></div>
+             <button id="addc">댓글 등록</button>`
+          : `<div class="meta"><a href="#/login">로그인</a> 후 댓글을 작성할 수 있습니다.</div>`}
+      </div>
+    </div>`;
+
+  if (mine) {
+    document.getElementById('edit').onclick = () => location.hash = '#/edit/' + id;
+    document.getElementById('del').onclick = async () => {
+      if (!confirm('이 글을 삭제할까요? 댓글도 함께 삭제됩니다.')) return;
+      try { await api('DELETE', '/api/posts/' + id); location.hash = '#/'; }
+      catch (e) { alert(e.message); }
+    };
+  }
+  if (me) {
+    document.getElementById('addc').onclick = async () => {
+      const content = document.getElementById('newc').value;
+      try { await api('POST', `/api/posts/${id}/comments`, { content }); viewPost(id); }
+      catch (e) { document.getElementById('cerr').textContent = e.message; }
+    };
+  }
+  bindCommentActions(id);
+}
+
+function commentHtml(c) {
+  const mine = me && me.id === c.authorId;
+  return `
+    <div class="comment" data-cid="${c.id}">
+      <div class="meta">${esc(c.author)} · ${fmt(c.createdAt)}${edited(c)}</div>
+      <div class="body">${esc(c.content)}</div>
+      ${mine ? `<div class="actions">
+        <button class="ghost small c-edit">수정</button>
+        <button class="danger small c-del">삭제</button></div>` : ''}
+    </div>`;
+}
+
+function bindCommentActions(postId) {
+  document.querySelectorAll('.comment').forEach((el) => {
+    const cid = el.dataset.cid;
+    const edit = el.querySelector('.c-edit');
+    const del = el.querySelector('.c-del');
+    if (edit) edit.onclick = () => {
+      const text = el.querySelector('.body').textContent;
+      el.querySelector('.body').innerHTML = `<textarea style="min-height:70px">${esc(text)}</textarea>
+        <button class="small c-save">저장</button> <button class="ghost small c-cancel">취소</button>`;
+      el.querySelector('.c-cancel').onclick = () => viewPost(postId);
+      el.querySelector('.c-save').onclick = async () => {
+        try { await api('PUT', '/api/comments/' + cid, { content: el.querySelector('textarea').value }); viewPost(postId); }
+        catch (e) { alert(e.message); }
+      };
+    };
+    if (del) del.onclick = async () => {
+      if (!confirm('이 댓글을 삭제할까요?')) return;
+      try { await api('DELETE', '/api/comments/' + cid); viewPost(postId); }
+      catch (e) { alert(e.message); }
+    };
+  });
+}
+
+// ---------- 화면: 글쓰기 / 수정 (로그인 필요) ----------
+async function viewForm(id) {
+  if (!requireLogin()) return;
+  let post = { title: '', content: '' };
+  if (id) {
+    try {
+      const data = await api('GET', '/api/posts/' + id);
+      if (!me || data.post.authorId !== me.id) { alert('본인이 쓴 글만 수정할 수 있습니다.'); location.hash = '#/post/' + id; return; }
+      post = data.post;
+    } catch (e) { alert(e.message); location.hash = '#/'; return; }
+  }
+  app.innerHTML = `
+    <div class="card">
+      <h2>${id ? '글 수정' : '글쓰기'}</h2>
+      <input id="title" placeholder="제목" value="${esc(post.title)}">
+      <textarea id="content" placeholder="내용">${esc(post.content)}</textarea>
+      <div class="err" id="err"></div>
+      <div class="actions">
+        <button id="save">${id ? '수정 완료' : '등록'}</button>
+        <a class="btn ghost" href="${id ? '#/post/' + id : '#/'}">취소</a>
+      </div>
+    </div>`;
+  document.getElementById('save').onclick = async () => {
+    const body = { title: document.getElementById('title').value, content: document.getElementById('content').value };
+    try {
+      const data = id ? await api('PUT', '/api/posts/' + id, body) : await api('POST', '/api/posts', body);
+      location.hash = '#/post/' + data.post.id;
+    } catch (e) { document.getElementById('err').textContent = e.message; }
+  };
+}
+
+// ---------- 화면: 로그인 / 회원가입 ----------
+function viewAuth(mode) {
+  const isLogin = mode === 'login';
+  app.innerHTML = `
+    <div class="card" style="max-width:420px;margin:0 auto">
+      <h2>${isLogin ? '로그인' : '회원가입'}</h2>
+      <input id="username" placeholder="아이디 (2~20자)" autocomplete="username">
+      <input id="password" type="password" placeholder="비밀번호 (6자 이상)" autocomplete="${isLogin ? 'current-password' : 'new-password'}">
+      <div class="err" id="err"></div>
+      <button id="go" style="width:100%">${isLogin ? '로그인' : '가입하기'}</button>
+      <p class="meta" style="text-align:center;margin-top:14px">
+        ${isLogin ? '계정이 없으신가요? <a href="#/signup">회원가입</a>' : '이미 계정이 있으신가요? <a href="#/login">로그인</a>'}
+      </p>
+    </div>`;
+  const submit = async () => {
+    const username = document.getElementById('username').value.trim();
+    const password = document.getElementById('password').value;
+    try {
+      if (isLogin) {
+        const data = await api('POST', '/api/login', { username, password });
+        localStorage.setItem('token', data.token);
+        me = data.user;
+        renderUserBox();
+        location.hash = '#/';
+      } else {
+        await api('POST', '/api/signup', { username, password });
+        alert('회원가입이 완료되었습니다. 로그인해 주세요.');
+        location.hash = '#/login';
+      }
+    } catch (e) { document.getElementById('err').textContent = e.message; }
+  };
+  document.getElementById('go').onclick = submit;
+  document.getElementById('password').onkeydown = (e) => { if (e.key === 'Enter') submit(); };
+}
+
+// ---------- 라우터 ----------
+async function route() {
+  const h = location.hash || '#/';
+  if (h === '#/login') return viewAuth('login');
+  if (h === '#/signup') return viewAuth('signup');
+  if (h === '#/write') return viewForm(null);
+  if (h.startsWith('#/edit/')) return viewForm(h.split('/')[2]);
+  if (h.startsWith('#/post/')) return viewPost(h.split('/')[2]);
+  return viewList();
+}
+
+(async () => {
+  if (localStorage.getItem('token')) {
+    try { me = (await api('GET', '/api/me')).user; } catch (e) { me = null; }
+    if (!me) localStorage.removeItem('token');
+  }
+  renderUserBox();
+  window.addEventListener('hashchange', route);
+  route();
+})();
+</script>
+</body>
+</html>
